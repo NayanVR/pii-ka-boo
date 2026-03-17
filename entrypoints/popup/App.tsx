@@ -3,6 +3,7 @@ import {
   Download,
   FileText,
   HardDrive,
+  Loader2,
   Shield,
   Unlock,
   UploadCloud,
@@ -11,12 +12,12 @@ import {
 import { createSignal, Show } from "solid-js";
 import "./App.css";
 
-// MOCKED IMPORTS - temporarily removed actual node processing logic from the frontend
-// The user asked to just focus on the UI for now. If node imports are present here, Vite fails to build.
+// We dynamically import processing modules only when needed to keep
+// the initial popup UI load incredibly fast (deferring WASM and heavy JS).
 // import { extractNativeText, extractOCRText, unifyTextTokens } from "./core/extractor";
 // import { buildDocumentMap, mapTokensToBoundingBoxes } from "./core/mapper";
-// import { mockPiiranhaInference } from "./core/piiranha-mock";
-// import { redactAndEmbed } from "./core/redactor";
+// import { runPiiranhaInference } from "./core/piiranha";
+// import { redactAndEmbed, reverseRedaction } from "./core/redactor";
 
 function App() {
   const [mode, setMode] = createSignal<"local" | "cloud">("local");
@@ -24,27 +25,49 @@ function App() {
   const [file, setFile] = createSignal<File | null>(null);
   const [isDragging, setIsDragging] = createSignal(false);
   const [password, setPassword] = createSignal("");
-  const [isModelDownloaded, setIsModelDownloaded] = createSignal(false);
+  const [isModelDownloaded, setIsModelDownloaded] = createSignal(
+    localStorage.getItem("isModelDownloaded") === "true",
+  );
   const [isDownloading, setIsDownloading] = createSignal(false);
   const [downloadProgress, setDownloadProgress] = createSignal(0);
+  const [isProcessing, setIsProcessing] = createSignal(false);
+  const [processingStep, setProcessingStep] = createSignal("");
 
-  const handleDownloadModel = () => {
+  const handleDownloadModel = async () => {
     setIsDownloading(true);
-    let progress = 0;
-    const interval = setInterval(() => {
-      progress += Math.floor(Math.random() * 10) + 5;
-      if (progress >= 100) {
-        progress = 100;
-        setDownloadProgress(progress);
-        clearInterval(interval);
-        setTimeout(() => {
-          setIsDownloading(false);
-          setIsModelDownloaded(true);
-        }, 400);
-      } else {
-        setDownloadProgress(progress);
-      }
-    }, 300);
+    setDownloadProgress(0);
+
+    try {
+      const { initPiiranhaModel } = await import("./core/piiranha");
+
+      await initPiiranhaModel((progressData: any) => {
+        // transformers.js sends events like { status: 'progress', progress: 54, file: 'model_fp16.onnx', ... }
+        if (progressData.status === "progress") {
+          // Track the progress of the .onnx file since it's the largest part of the download
+          if (progressData.file && progressData.file.includes(".onnx")) {
+            setDownloadProgress(Math.round(progressData.progress));
+          } else if (!progressData.file) {
+            // Fallback if file name isn't specified
+            setDownloadProgress(Math.round(progressData.progress || 0));
+          }
+        } else if (
+          progressData.status === "ready" ||
+          progressData.status === "done"
+        ) {
+          if (progressData.file && progressData.file.includes(".onnx")) {
+            setDownloadProgress(100);
+          }
+        }
+      });
+
+      setIsDownloading(false);
+      setIsModelDownloaded(true);
+      localStorage.setItem("isModelDownloaded", "true");
+    } catch (err) {
+      console.error("Model download failed:", err);
+      alert("Failed to download model. Please check console.");
+      setIsDownloading(false);
+    }
   };
 
   const onDragOver = (e: DragEvent) => {
@@ -89,66 +112,142 @@ function App() {
     else return (bytes / 1048576).toFixed(1) + " MB";
   };
 
-  const handleSubmit = async () => {
-    const selectedFile = file();
-    const filePassword = password();
-    if (!selectedFile || !filePassword) return;
-
-    if (mode() === "cloud") {
-      alert("Cloud mode is coming soon!");
-      return;
+  const saveFile = async (
+    saveHandle: FileSystemFileHandle | null,
+    bytes: Uint8Array,
+    filename: string,
+  ) => {
+    setProcessingStep("Saving secure document...");
+    console.log("6. Saving file...");
+    if (saveHandle) {
+      const writable = await saveHandle.createWritable();
+      // Type assertion to fix TS generic ArrayBufferLike vs ArrayBuffer mismatch
+      await writable.write(bytes as any);
+      await writable.close();
+    } else {
+      // Fallback for older browsers / extension views that don't support showSaveFilePicker
+      const blob = new Blob([new Uint8Array(bytes)], {
+        type: "application/pdf",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download =
+        action() === "redact"
+          ? `redacted_${filename}`
+          : `unredacted_${filename}`;
+      a.click();
+      URL.revokeObjectURL(url);
     }
+  };
 
-    const fileBytes = new Uint8Array(await selectedFile.arrayBuffer());
-    
-    // MOCK PROCESSING (UI Context only)
-    /* 
-    const { tokens: nativeTokens, metadata } = await extractNativeText(fileBytes);
-    const ocrTokens = await extractOCRText(fileBytes);
-    const unifiedTokens = unifyTextTokens(nativeTokens, ocrTokens);
-    const documentMap = buildDocumentMap(unifiedTokens);
-    const piiTokens = await mockPiiranhaInference(documentMap.fullText);
-    const boundingBoxes = mapTokensToBoundingBoxes(documentMap, piiTokens);
-    */
-
+  const handleSubmit = async () => {
     try {
+      const selectedFile = file();
+      const filePassword = password();
+      if (!selectedFile || !filePassword) return;
+
+      if (mode() === "cloud") {
+        alert("Cloud mode is coming soon!");
+        return;
+      }
+
+      // Step 0: Obtain the save handle BEFORE doing async processing to preserve
+      // the transient user interaction/gesture
+      let saveHandle: FileSystemFileHandle | null = null;
+      if ("showSaveFilePicker" in window) {
+        try {
+          // @ts-ignore
+          saveHandle = await window.showSaveFilePicker({
+            suggestedName:
+              action() === "redact"
+                ? `redacted_${selectedFile.name}`
+                : `unredacted_${selectedFile.name}`,
+            types: [
+              {
+                description: "PDF Document",
+                accept: { "application/pdf": [".pdf"] },
+              },
+            ],
+          });
+        } catch (err: any) {
+          if (err.name === "AbortError") return; // User cancelled the picker
+          console.warn(
+            "showSaveFilePicker failed to initialize, falling back",
+            err,
+          );
+        }
+      }
+
+      setIsProcessing(true);
+      setProcessingStep("Loading processing engines...");
+      const fileBytes = new Uint8Array(await selectedFile.arrayBuffer());
       let resultBytes: Uint8Array;
 
-      if (action() === "redact") {
-        // MOCK: using original fileBytes since we disabled Node process logic in UI for now
-        // resultBytes = await redactAndEmbed(fileBytes, boundingBoxes, filePassword, metadata);
-        resultBytes = fileBytes;
-      } else {
-        // Fallback for unredact mode
-        // For demonstration, you'd call reverseRedaction here
-        resultBytes = fileBytes; 
+      const { reverseRedaction } = await import("./core/redactor");
+
+      if (action() === "unredact") {
+        setProcessingStep("Reversing redaction and decrypting...");
+        console.log("Reversing redaction...");
+        resultBytes = await reverseRedaction(fileBytes.slice(), filePassword);
+        await saveFile(saveHandle, resultBytes, selectedFile.name);
+        return;
       }
 
-      // Ask user where to save the file
-      if ('showSaveFilePicker' in window) {
-        // @ts-ignore - TS might not know about showSaveFilePicker
-        const saveHandle = await window.showSaveFilePicker({
-          suggestedName: action() === 'redact' ? `redacted_${selectedFile.name}` : `unredacted_${selectedFile.name}`,
-          types: [{
-            description: 'PDF Document',
-            accept: { 'application/pdf': ['.pdf'] },
-          }],
-        });
-        const writable = await saveHandle.createWritable();
-        await writable.write(resultBytes);
-        await writable.close();
-      } else {
-        // Fallback for older browsers / extension views that don't support showSaveFilePicker
-        const blob = new Blob([resultBytes], { type: 'application/pdf' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = action() === 'redact' ? `redacted_${selectedFile.name}` : `unredacted_${selectedFile.name}`;
-        a.click();
-        URL.revokeObjectURL(url);
-      }
-    } catch (e) {
-      console.error("Save operation cancelled or failed:", e);
+      // DYNAMICALLY load heavy modules only when processing starts
+      // This prevents the popup from lagging when you first click the extension icon.
+      console.log("Loading heavy processing engines (WASM, PDF.js, etc)...");
+      const [
+        { extractNativeText, extractOCRText, unifyTextTokens },
+        { buildDocumentMap, mapTokensToBoundingBoxes },
+        { runPiiranhaInference },
+        { redactAndEmbed },
+      ] = await Promise.all([
+        import("./core/extractor"),
+        import("./core/mapper"),
+        import("./core/piiranha"),
+        import("./core/redactor"),
+      ]);
+
+      // PROCESSING
+      setProcessingStep("Extracting native PDF text...");
+      console.log("1. Extracting native text...");
+      // pdf.js and tesseract.js workers both detach/consume ArrayBuffers when passed as messages,
+      // so we MUST pass a .slice() (copy) of the bytes for every discrete step!
+      const { tokens: nativeTokens, metadata } = await extractNativeText(
+        fileBytes.slice(),
+      );
+
+      setProcessingStep("Running OCR on images (this may take a moment)...");
+      console.log("2. Extracting OCR text...");
+      const ocrTokens = await extractOCRText(fileBytes.slice());
+
+      setProcessingStep("Unifying document map...");
+      console.log("3. Unifying tokens map...");
+      const unifiedTokens = unifyTextTokens(nativeTokens, ocrTokens);
+      const documentMap = buildDocumentMap(unifiedTokens);
+
+      setProcessingStep("Analyzing text for PII...");
+      console.log("4. Running Piiranha ML inference...");
+      const piiTokens = await runPiiranhaInference(documentMap.fullText);
+      const boundingBoxes = mapTokensToBoundingBoxes(documentMap, piiTokens);
+
+      setProcessingStep("Rasterizing and applying redactions...");
+      console.log("5. Redacting and embedding...");
+      resultBytes = await redactAndEmbed(
+        fileBytes.slice(),
+        boundingBoxes,
+        filePassword,
+        metadata,
+      );
+      await saveFile(saveHandle, resultBytes, selectedFile.name);
+    } catch (e: any) {
+      console.error("Processing operation failed:", e);
+      alert(
+        "Error during execution (check console): " + (e.message || String(e)),
+      );
+    } finally {
+      setIsProcessing(false);
     }
   };
 
@@ -269,14 +368,34 @@ function App() {
                 </div>
               )}
 
+              <Show when={isProcessing() && processingStep()}>
+                <div
+                  class="processing-status"
+                  style={{
+                    "text-align": "center",
+                    "margin-bottom": "1rem",
+                    color: "var(--text-secondary)",
+                    display: "flex",
+                    "align-items": "center",
+                    "justify-content": "center",
+                    gap: "0.5rem",
+                  }}
+                >
+                  <Loader2 class="animate-spin" size={16} />
+                  <span>{processingStep()}</span>
+                </div>
+              </Show>
+
               <button
                 class="btn-primary"
-                disabled={!file() || !password()}
+                disabled={!file() || !password() || isProcessing()}
                 onClick={handleSubmit}
               >
-                {action() === "redact"
-                  ? "Redact Document"
-                  : "Un-redact Document"}
+                {isProcessing()
+                  ? "Processing..."
+                  : action() === "redact"
+                    ? "Redact Document"
+                    : "Un-redact Document"}
               </button>
             </>
           }

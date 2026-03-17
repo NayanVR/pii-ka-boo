@@ -4,6 +4,7 @@ export interface BoundingBox {
     width: number;
     height: number;
     pageIndex: number;
+    type?: "native" | "ocr";
 }
 
 export interface TextToken {

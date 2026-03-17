@@ -1,15 +1,12 @@
-import { createCanvas } from 'canvas';
-import { dirname, join } from 'path';
-import { getDocument, OPS } from 'pdfjs-dist';
+import * as pdfjsLib from 'pdfjs-dist';
 import Tesseract from 'tesseract.js';
+import { browser } from 'wxt/browser';
 import type { TextToken } from './types';
 
-const STANDARD_FONT_DATA_URL = join(dirname(require.resolve('pdfjs-dist/package.json')), 'standard_fonts/');
-
-// Depending on the environment, you might need to specify the worker.
-// Since we are running Server-side/Bun and not rendering UI, we can bypass it for text extraction,
-// but setting it up is good practice if we do images.
-// pdfjsLib.GlobalWorkerOptions.workerSrc = '...';
+// Initialize PDF.js worker using the modern Vite approach
+// WXT/Vite handles the URL resolution automatically
+import pdfjsWorker from 'pdfjs-dist/build/pdf.worker?url';
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
 
 export interface PDFMetadata {
     pageCount: number;
@@ -21,222 +18,175 @@ export interface ExtractionResult {
     metadata: PDFMetadata;
 }
 
-/**
- * Extracts native text elements from a PDF.
- * Converts pdfjs TextItems into our universal TextToken format.
- * Also returns page metadata (count and dimensions) for rasterization.
- */
 export async function extractNativeText(fileBytes: Uint8Array): Promise<ExtractionResult> {
-    const textTokens: TextToken[] = [];
-    const pageDimensions: { width: number; height: number }[] = [];
+    const loadingTask = pdfjsLib.getDocument({ data: fileBytes });
+    const pdfDoc = await loadingTask.promise;
 
-    const loadingTask = getDocument({ data: fileBytes, standardFontDataUrl: STANDARD_FONT_DATA_URL });
-    const pdfDocument = await loadingTask.promise;
+    const tokens: TextToken[] = [];
+    const metadata: PDFMetadata = { pageCount: pdfDoc.numPages, pageDimensions: [] };
 
-    const numPages = pdfDocument.numPages;
-
-    for (let i = 1; i <= numPages; i++) {
-        const page = await pdfDocument.getPage(i);
-        const viewport = page.getViewport({ scale: 1 });
-        pageDimensions.push({ width: viewport.width, height: viewport.height });
+    for (let i = 1; i <= pdfDoc.numPages; i++) {
+        const page = await pdfDoc.getPage(i);
+        const viewport = page.getViewport({ scale: 1.0 });
+        metadata.pageDimensions.push({ width: viewport.width, height: viewport.height });
 
         const textContent = await page.getTextContent();
-
         for (const item of textContent.items) {
-            // Check if it's a TextItem (has a 'str' property) vs a TextMarkedContent
             if ('str' in item) {
-                // transformation matrix: [scaleX, skewY, skewX, scaleY, translateX, translateY]
-                const transform = item.transform;
-                const x = transform[4];
-                const y = transform[5];
+                // Approximate bounding box from transform
+                // item.transform is [scaleX, skewY, skewX, scaleY, translateX, translateY]
+                const tx = item.transform;
                 const width = item.width;
-                const height = item.height;
+                const height = item.height || tx[3]; // scaleY if height missing
 
-                // We skip pure whitespace elements to keep the map clean,
-                // but keep spaces between words
-                if (item.str.trim() !== '') {
-                    textTokens.push({
-                        text: item.str,
-                        x,
-                        y,
-                        width,
-                        height,
-                        pageIndex: i,
-                        type: 'native'
-                    });
-                }
+                tokens.push({
+                    text: item.str,
+                    pageIndex: i, // 1-based correctly
+                    x: tx[4],
+                    y: tx[5], // pdfjs origin is bottom-left, y goes up
+                    width: width,
+                    height: height,
+                    type: 'native'
+                });
             }
         }
     }
-
-    return {
-        tokens: textTokens,
-        metadata: { pageCount: numPages, pageDimensions }
-    };
+    return { tokens, metadata };
 }
 
-/**
- * Extracts embedded images from the PDF, runs OCR on each,
- * and maps the word bounding boxes back to PDF-point coordinates.
- */
+
 export async function extractOCRText(fileBytes: Uint8Array): Promise<TextToken[]> {
-    const ocrTokens: TextToken[] = [];
-
-    const loadingTask = getDocument({ data: fileBytes, standardFontDataUrl: STANDARD_FONT_DATA_URL });
-    const pdfDocument = await loadingTask.promise;
-    const numPages = pdfDocument.numPages;
-
-    // Create a single tesseract worker for all images
-    const worker = await Tesseract.createWorker('eng');
-
     try {
-        for (let pageIdx = 1; pageIdx <= numPages; pageIdx++) {
-            const page = await pdfDocument.getPage(pageIdx);
-            const ops = await page.getOperatorList();
+        console.log("[OCR] Loading PDF document...");
+        const loadingTask = pdfjsLib.getDocument({ data: fileBytes });
+        const pdfDoc = await loadingTask.promise;
+        const tokens: TextToken[] = [];
 
-            // Walk operator list to find images and their CTM (Current Transform Matrix)
-            // Pattern: save → transform → paintImageXObject → restore
-            let currentTransform = [1, 0, 0, 1, 0, 0];
-            const transformStack: number[][] = [];
+        console.log("[OCR] Initializing Tesseract worker...");
+        const workerPath = browser.runtime.getURL('/tesseract/worker.min.js');
+        const corePath = browser.runtime.getURL('/tesseract/tesseract-core.wasm.js');
+        const langPath = browser.runtime.getURL('/tesseract/lang-data' as Parameters<typeof browser.runtime.getURL>[0]);
 
-            interface ImagePlacement {
-                name: string;
-                ctm: number[];
+        const worker = await Tesseract.createWorker("eng", 1, {
+            workerPath,
+            corePath,
+            langPath,
+            workerBlobURL: false,
+            logger: m => console.log('Tesseract:', m)
+        });
+        console.log("[OCR] Tesseract worker initialized successfully.");
+
+        for (let i = 1; i <= pdfDoc.numPages; i++) {
+            console.log(`[OCR] Processing page ${i} of ${pdfDoc.numPages}...`);
+            const page = await pdfDoc.getPage(i);
+            const viewport = page.getViewport({ scale: 2.0 });
+
+            let canvas: HTMLCanvasElement | OffscreenCanvas;
+            let context: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+            if (typeof OffscreenCanvas !== 'undefined') {
+                canvas = new OffscreenCanvas(viewport.width, viewport.height);
+                context = canvas.getContext('2d') as OffscreenCanvasRenderingContext2D;
+            } else {
+                canvas = document.createElement('canvas');
+                canvas.width = viewport.width;
+                canvas.height = viewport.height;
+                context = canvas.getContext('2d') as CanvasRenderingContext2D;
             }
 
-            const imagePlacements: ImagePlacement[] = [];
+            const renderContext = {
+                canvasContext: context as any,
+                viewport: viewport,
+                canvas: canvas as any
+            };
 
-            for (let i = 0; i < ops.fnArray.length; i++) {
-                const fn = ops.fnArray[i];
-                if (fn === OPS.save) {
-                    transformStack.push([...currentTransform]);
-                } else if (fn === OPS.restore) {
-                    currentTransform = transformStack.pop() || [1, 0, 0, 1, 0, 0];
-                } else if (fn === OPS.transform) {
-                    currentTransform = ops.argsArray[i] as number[];
-                } else if (fn === OPS.paintImageXObject || fn === OPS.paintImageXObjectRepeat) {
-                    const imgName = ops.argsArray[i][0] as string;
-                    imagePlacements.push({ name: imgName, ctm: [...currentTransform] });
+            await page.render(renderContext).promise;
+            console.log(`[OCR] Page ${i} rendered to canvas. Converting to blob...`);
+
+            let blob: Blob;
+            if (canvas instanceof OffscreenCanvas) {
+                blob = await canvas.convertToBlob({ type: 'image/png' });
+            } else {
+                blob = await new Promise<Blob>((resolve, reject) => {
+                    canvas.toBlob(b => {
+                        if (b) resolve(b);
+                        else reject(new Error('Canvas toBlob failed'));
+                    }, 'image/png');
+                });
+            }
+
+            console.log(`[OCR] Blob created for page ${i}, size: ${blob.size}. Starting OCR recognition...`);
+
+            // In Tesseract.js v7, `blocks` and bounding box details are disabled by default to save memory.
+            // We must explicitly request `blocks: true` in the output formats parameter.
+            const { data } = await worker.recognize(blob, {}, { blocks: true, text: true });
+
+            console.log(`[OCR] OCR recognition completed for page ${i}. Parsed ${data.text.length} characters.`);
+            console.log(`[OCR] RAW TEXT DUMP for page ${i}:\n`, data.text);
+
+            // Debugging the exact structure of what Tesseract actually returned vs the TS types
+            console.log(`[OCR] data contains keys:`, Object.keys(data));
+            console.log(`[OCR] data.lines:`, (data as any).lines?.length);
+            console.log(`[OCR] data.words:`, (data as any).words?.length);
+            console.log(`[OCR] data.blocks:`, data.blocks?.length);
+
+            // Tesseract v7 might place words directly on `data.words` rather than nested deep inside blocks depending on OS output format
+            const wordsList = (data as any).words || [];
+
+            const blocks = data.blocks || [];
+            let pageTokenCount = 0;
+
+            if (wordsList.length > 0) {
+                console.log(`[OCR] Extracting from data.words array directly.`);
+                for (const word of wordsList) {
+                    const token = {
+                        text: word.text,
+                        pageIndex: i, // 1-based correctly
+                        x: word.bbox.x0 / 2.0, // Scale down by 2 (since viewport scale was 2)
+                        y: (viewport.height - word.bbox.y1) / 2.0, // Invert Y and scale down
+                        width: (word.bbox.x1 - word.bbox.x0) / 2.0,
+                        height: (word.bbox.y1 - word.bbox.y0) / 2.0,
+                        type: 'ocr' as const
+                    };
+                    tokens.push(token);
+                    pageTokenCount++;
                 }
-            }
-
-            if (imagePlacements.length === 0) continue;
-
-            for (const placement of imagePlacements) {
-                const imgData = page.objs.get(placement.name);
-                if (!imgData || !imgData.data) continue;
-
-                // Convert raw pixel data to PNG for tesseract
-                const pngBuffer = rawImageToPng(imgData);
-
-                // Run OCR with word-level output
-                const result = await worker.recognize(pngBuffer, {}, { blocks: true });
-
-                if (!result.data.blocks) continue;
-
-                // CTM: [scaleX, skewY, skewX, scaleY, translateX, translateY]
-                // For images: scaleX = image width in PDF points, scaleY = image height in PDF points
-                // translateX/Y = bottom-left corner position in PDF points
-                const pdfX = placement.ctm[4]; // image left edge in PDF points
-                const pdfY = placement.ctm[5]; // image bottom edge in PDF points
-                const pdfW = placement.ctm[0]; // image width in PDF points
-                const pdfH = placement.ctm[3]; // image height in PDF points
-
-                // Scale factors: image pixels → PDF points
-                const scaleX = pdfW / imgData.width;
-                const scaleY = pdfH / imgData.height;
-
-                for (const block of result.data.blocks) {
-                    for (const para of block.paragraphs) {
-                        for (const line of para.lines) {
+            } else {
+                console.log(`[OCR] Extracting via deeply nested blocks iterator.`);
+                for (const block of blocks) {
+                    for (const paragraph of block.paragraphs) {
+                        for (const line of paragraph.lines) {
                             for (const word of line.words) {
-                                if (!word.text.trim()) continue;
-
-                                // Tesseract bbox is in image pixels (origin top-left, Y down)
-                                // PDF coordinates are origin bottom-left, Y up
-                                const imgPixelX = word.bbox.x0;
-                                const imgPixelY = word.bbox.y0;
-                                const imgPixelW = word.bbox.x1 - word.bbox.x0;
-                                const imgPixelH = word.bbox.y1 - word.bbox.y0;
-
-                                // Convert to PDF points
-                                const wordPdfX = pdfX + imgPixelX * scaleX;
-                                // Flip Y: PDF bottom-left → tesseract measures from top
-                                const wordPdfY = pdfY + pdfH - (imgPixelY + imgPixelH) * scaleY;
-                                const wordPdfW = imgPixelW * scaleX;
-                                const wordPdfH = imgPixelH * scaleY;
-
-                                ocrTokens.push({
+                                const token = {
                                     text: word.text,
-                                    x: wordPdfX,
-                                    y: wordPdfY,
-                                    width: wordPdfW,
-                                    height: wordPdfH,
-                                    pageIndex: pageIdx,
-                                    type: 'ocr',
-                                });
+                                    pageIndex: i, // 1-based correctly
+                                    x: word.bbox.x0 / 2.0, // Scale down by 2 (since viewport scale was 2)
+                                    y: (viewport.height - word.bbox.y1) / 2.0, // Invert Y and scale down
+                                    width: (word.bbox.x1 - word.bbox.x0) / 2.0,
+                                    height: (word.bbox.y1 - word.bbox.y0) / 2.0,
+                                    type: 'ocr' as const
+                                };
+                                tokens.push(token);
+                                pageTokenCount++;
                             }
                         }
                     }
                 }
             }
+
+            console.log(`[OCR] Generated ${pageTokenCount} token objects for page ${i}.`);
         }
-    } finally {
+
         await worker.terminate();
+        return tokens;
+    } catch (e: any) {
+        console.error("OCR Extraction failed:", e);
+        alert(`OCR Extraction failed: ${e.message || e}`);
+        // Return empty so the rest of the flow is not entirely disrupted
+        return [];
     }
-
-    return ocrTokens;
 }
 
-/**
- * Converts raw pdfjs image data (RGB/RGBA/Grayscale) into a PNG buffer.
- */
-function rawImageToPng(imgData: { width: number; height: number; data: Uint8ClampedArray; kind: number }): Buffer {
-    const canvas = createCanvas(imgData.width, imgData.height);
-    const ctx = canvas.getContext('2d');
-    const canvasImageData = ctx.createImageData(imgData.width, imgData.height);
-    const src = imgData.data;
-    const dst = canvasImageData.data;
-
-    if (imgData.kind === 1) {
-        // Grayscale → RGBA
-        for (let p = 0, di = 0; p < imgData.width * imgData.height; p++) {
-            dst[di++] = src[p];
-            dst[di++] = src[p];
-            dst[di++] = src[p];
-            dst[di++] = 255;
-        }
-    } else if (imgData.kind === 2) {
-        // RGB → RGBA
-        let si = 0, di = 0;
-        for (let p = 0; p < imgData.width * imgData.height; p++) {
-            dst[di++] = src[si++];
-            dst[di++] = src[si++];
-            dst[di++] = src[si++];
-            dst[di++] = 255;
-        }
-    } else {
-        // RGBA (kind 3) — direct copy
-        dst.set(src);
-    }
-
-    ctx.putImageData(canvasImageData, 0, 0);
-    return canvas.toBuffer('image/png');
-}
-
-/**
- * Unifies native and ocr text tokens, sorting them by standard reading order (Y top-to-bottom, X left-to-right).
- */
-export function unifyTextTokens(native: TextToken[], ocr: TextToken[]): TextToken[] {
-    const combined = [...native, ...ocr];
-
-    return combined.sort((a, b) => {
-        if (a.pageIndex !== b.pageIndex) return a.pageIndex - b.pageIndex;
-        // Basic reading order: sort by Y descending (PDF Y is bottom-up usually, so Y descending means top of page), then X ascending.
-        // pdf.js coordinates typically have (0,0) at bottom-left.
-        if (Math.abs(b.y - a.y) > 5) {
-            return b.y - a.y;
-        }
-        return a.x - b.x;
-    });
+export function unifyTextTokens(nativeTokens: TextToken[], ocrTokens: TextToken[]): TextToken[] {
+    return [...nativeTokens, ...ocrTokens];
 }

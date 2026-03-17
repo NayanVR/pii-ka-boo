@@ -1,7 +1,6 @@
-// Removed fs imports since we are using Uint8Array now
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
-import { rasterizeWithRedactions } from './rasterizer';
-import { decryptBuffer, encryptBuffer } from './security';
+import { burnRedactionBoxes } from './rasterizer';
+import { decryptOriginal, encryptOriginal } from './security';
 import type { BoundingBox } from './types';
 
 /**
@@ -16,28 +15,15 @@ export async function redactAndEmbed(
     metadata: { pageCount: number; pageDimensions: { width: number; height: number }[] }
 ): Promise<Uint8Array> {
     // 1. Encrypt the original bytes BEFORE we touch anything
-    const encryptedOriginal = encryptBuffer(originalPdfBytes, password);
+    const encryptedOriginal = encryptOriginal(originalPdfBytes.slice(), password);
 
     // 2. Rasterize every page with black boxes burned into the image
+    // burnRedactionBoxes returns fully formed PDF bytes
     console.log("   Rasterizing pages with redactions burned in...");
-    // @ts-ignore - Temporary cast to satisfy rasterizeWithRedactions which we'll update or swap later
-    const rasterizedPages = await rasterizeWithRedactions(originalPdfBytes, boundingBoxes, metadata.pageCount, metadata.pageDimensions);
+    const pdfBytesWithRedactions = await burnRedactionBoxes(originalPdfBytes.slice(), boundingBoxes);
 
-    // 3. Build a completely new PDF from the flat PNG images
-    const newPdfDoc = await PDFDocument.create();
-
-    for (const rPage of rasterizedPages) {
-        const pngImage = await newPdfDoc.embedPng(rPage.pngBuffer);
-        // Create a page matching the original PDF page dimensions
-        const page = newPdfDoc.addPage([rPage.width, rPage.height]);
-        // Draw the rasterized image to fill the entire page
-        page.drawImage(pngImage, {
-            x: 0,
-            y: 0,
-            width: rPage.width,
-            height: rPage.height,
-        });
-    }
+    // 3. Load the rasterized PDF
+    const newPdfDoc = await PDFDocument.load(pdfBytesWithRedactions);
 
     // 4. Attach the encrypted original as a hidden file
     await newPdfDoc.attach(encryptedOriginal, 'original.enc.pdf', {
@@ -48,8 +34,8 @@ export async function redactAndEmbed(
     });
 
     // 5. Serialize and return the bytes directly
-    const pdfBytes = await newPdfDoc.save();
-    return pdfBytes;
+    const finalPdfBytes = await newPdfDoc.save();
+    return finalPdfBytes;
 }
 
 /**
@@ -64,13 +50,14 @@ export async function reverseRedaction(
     const catalog = pdfDoc.catalog;
 
     // Traverse the PDF structure to find /Names -> /EmbeddedFiles -> /Names Array
-    const names = catalog.lookup(PDFName.of('Names'), PDFDict);
-    if (!names) throw new Error("No embedded files found in this PDF.");
+    // We use lookupMaybe instead of lookup because if these don't exist, we want a clean undefined, not an exception
+    const names = catalog.lookupMaybe(PDFName.of('Names'), PDFDict);
+    if (!names) throw new Error("No embedded files found in this PDF. Are you sure it was redacted by PII-ka-boo?");
 
-    const embeddedFiles = names.lookup(PDFName.of('EmbeddedFiles'), PDFDict);
-    if (!embeddedFiles) throw new Error("No embedded files found in this PDF.");
+    const embeddedFiles = names.lookupMaybe(PDFName.of('EmbeddedFiles'), PDFDict);
+    if (!embeddedFiles) throw new Error("No embedded files found in this PDF. Are you sure it was redacted by PII-ka-boo?");
 
-    const namesArray = embeddedFiles.lookup(PDFName.of('Names'), PDFArray);
+    const namesArray = embeddedFiles.lookupMaybe(PDFName.of('Names'), PDFArray);
     if (!namesArray) throw new Error("No embedded files array found.");
 
     let encryptedData: Uint8Array | null = null;
@@ -86,7 +73,7 @@ export async function reverseRedaction(
                     // The embedded file is FlateDecode compressed by pdf-lib,
                     // so we must decompress it to get the original bytes
                     const decoded = decodePDFRawStream(stream);
-                    encryptedData = decoded.decode();
+                    encryptedData = decoded.decode(); // Decode raw stream
                     break;
                 }
             }
@@ -99,7 +86,8 @@ export async function reverseRedaction(
 
     // Attempt decryption
     try {
-        const decryptedBytes = decryptBuffer(encryptedData, password);
+        const decryptedBytes = decryptOriginal(encryptedData, password);
+        if (!decryptedBytes) throw new Error("Decryption returned null");
         return decryptedBytes;
     } catch (e) {
         throw new Error("Failed to decrypt. Usually means incorrect password.");

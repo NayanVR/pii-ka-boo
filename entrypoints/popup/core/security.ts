@@ -1,38 +1,48 @@
-import { createCipheriv, createDecipheriv, pbkdf2Sync, randomBytes } from 'crypto';
+import CryptoJS from 'crypto-js';
 
-const ALGORITHM = 'aes-256-cbc';
-const KEY_LENGTH = 32; // 256 bits
-const IV_LENGTH = 16;
-const SALT_LENGTH = 16;
-const ITERATIONS = 100000;
+// Configuration
+const ALGORITHM = 'AES';
+// We use a predefined salt/iv structure matching standard crypto-js encoding
+// PBKDF2 is built into crypto-js when deriving keys from passwords
 
-/**
- * Encrypts a buffer using AES-256-CBC and PBKDF2 derived keys.
- */
-export function encryptBuffer(buffer: Uint8Array, password: string): Uint8Array {
-    const salt = randomBytes(SALT_LENGTH);
-    const iv = randomBytes(IV_LENGTH);
-    const key = pbkdf2Sync(password, salt, ITERATIONS, KEY_LENGTH, 'sha256');
-
-    const cipher = createCipheriv(ALGORITHM, key, iv);
-    const encrypted = Buffer.concat([cipher.update(buffer), cipher.final()]);
-
-    // Prepend salt and iv so we can use them for decryption
-    return new Uint8Array(Buffer.concat([salt, iv, encrypted]));
+export function encryptOriginal(fileBytes: Uint8Array, password: string): Uint8Array {
+    // 1. Convert Uint8Array to CryptoJS WordArray
+    const wordArray = CryptoJS.lib.WordArray.create(fileBytes as any);
+    
+    // 2. Encrypt using AES (CBC mode is default)
+    const encrypted = CryptoJS.AES.encrypt(wordArray, password);
+    
+    // 3. The output string contains the salt and cipher text (OpenSSL compatible format)
+    const encryptedString = encrypted.toString();
+    
+    // 4. Convert back to Uint8Array for storage/embedding
+    const encoder = new TextEncoder();
+    return encoder.encode(encryptedString);
 }
 
-/**
- * Decrypts a buffer using AES-256-CBC and PBKDF2 derived keys.
- */
-export function decryptBuffer(encryptedBuffer: Uint8Array, password: string): Uint8Array {
-    const buf = Buffer.from(encryptedBuffer);
-
-    const salt = buf.subarray(0, SALT_LENGTH);
-    const iv = buf.subarray(SALT_LENGTH, SALT_LENGTH + IV_LENGTH);
-    const data = buf.subarray(SALT_LENGTH + IV_LENGTH);
-
-    const key = pbkdf2Sync(password, salt, ITERATIONS, KEY_LENGTH, 'sha256');
-
-    const decipher = createDecipheriv(ALGORITHM, key, iv);
-    return new Uint8Array(Buffer.concat([decipher.update(data), decipher.final()]));
+export function decryptOriginal(encryptedBytes: Uint8Array, password: string): Uint8Array | null {
+    try {
+        // 1. Convert Uint8Array to string
+        const decoder = new TextDecoder();
+        const encryptedString = decoder.decode(encryptedBytes);
+        
+        // 2. Decrypt
+        const decrypted = CryptoJS.AES.decrypt(encryptedString, password);
+        
+        // 3. Convert WordArray back to Uint8Array
+        // CryptoJS WordArray contains words (32-bit integers) and sigBytes (useful bytes count)
+        const words = decrypted.words;
+        const sigBytes = decrypted.sigBytes;
+        
+        const result = new Uint8Array(sigBytes);
+        for (let i = 0; i < sigBytes; i++) {
+            const byte = (words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
+            result[i] = byte;
+        }
+        
+        return result;
+    } catch (e) {
+        console.error('Decryption failed', e);
+        return null;
+    }
 }

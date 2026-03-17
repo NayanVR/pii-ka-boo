@@ -29,6 +29,10 @@ export function buildDocumentMap(tokens: TextToken[]): DocumentMap {
         fullText += " ";
     }
 
+    console.log(`[Mapper] Built document map. Total tokens unified: ${tokens.length}. Resulting text length: ${fullText.length}.`);
+    // Uncomment this to see the exact text the NLP parses if you still have issues:
+    // console.log("[Mapper] FULL ASSEMBLED TEXT:\n", fullText);
+
     return { fullText, tokenRanges };
 }
 
@@ -48,14 +52,18 @@ export function mapTokensToBoundingBoxes(
             return Math.max(range.start, pii.startChar) < Math.min(range.end, pii.endChar);
         });
 
+        console.log(`[Mapper] PII token "${pii.text}" (chars ${pii.startChar}-${pii.endChar}) intersected with ${intersectingTokens.length} visual tokens.`);
+
         // Convert the intersecting textual tokens back into structural bounding boxes
         for (const match of intersectingTokens) {
+            console.log(`[Mapper]   -> Matched token text: "${match.token.text}" on page ${match.token.pageIndex} at x:${Math.round(match.token.x)}, y:${Math.round(match.token.y)} (Native W:${match.token.width}, H:${match.token.height}) [Type: ${match.token.type}]`);
             boundingBoxes.push({
                 x: match.token.x,
                 y: match.token.y,
                 width: match.token.width,
                 height: match.token.height,
-                pageIndex: match.token.pageIndex
+                pageIndex: match.token.pageIndex,
+                type: match.token.type
             });
         }
     }
