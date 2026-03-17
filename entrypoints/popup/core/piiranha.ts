@@ -1,3 +1,4 @@
+import MLWorker from "./ml-worker.ts?worker";
 import type { PIIToken } from "./types";
 
 // Keep a persistent worker reference
@@ -13,7 +14,7 @@ const EXACT_PII_PATTERNS = [
     { type: "AHV_AVS", regex: /\b756\.\d{4}\.\d{4}\.\d{2}\b/g },
     { type: "IBAN", regex: /\b[A-Z]{2}\d{2}(?:[ ]?\d{4}){4,5}(?:[ ]?\d{1,3})?\b/gi },
     { type: "CREDIT_CARD", regex: /\b(?:\d[\s-]*?){13,16}\b/g },
-    { type: "PASSPORT", regex: /\b[A-Z0-9]{8,9}\b/gi }
+    { type: "PASSPORT", regex: /\b(?:[A-Z]{1,2}\d{7,8}|\d{9})\b/gi }
 ];
 
 function extractRegexPII(text: string): PIIToken[] {
@@ -109,9 +110,7 @@ function reconstructFromOriginal(tokens: any[], originalText: string) {
  */
 export async function initPiiranhaModel(onProgress: (data: any) => void): Promise<void> {
     if (!worker) {
-        worker = new Worker(new URL("./ml-worker.ts", import.meta.url), {
-            type: "module"
-        });
+        worker = new MLWorker();
     }
 
     const messageId = ++messageIdCounter;
@@ -146,9 +145,7 @@ export async function initPiiranhaModel(onProgress: (data: any) => void): Promis
  */
 export async function runPiiranhaInference(text: string): Promise<PIIToken[]> {
     if (!worker) {
-        worker = new Worker(new URL("./ml-worker.ts", import.meta.url), {
-            type: "module"
-        });
+        worker = new MLWorker();
     }
 
     const messageId = ++messageIdCounter;
@@ -220,12 +217,17 @@ export async function runPiiranhaInference(text: string): Promise<PIIToken[]> {
 
                 // Generate Regex PIIs
                 const regexFindings = extractRegexPII(text);
-                console.log(`[Regex] Found ${regexFindings.length} hard-pattern matches`);
+
+                console.groupCollapsed("[🦊 PII-ka-boo] Detection Breakdown");
+                console.log("[🧠 ML Model Findings] =>", tokens.map(t => `${t.label}: "${t.text}"`));
+                console.log("[🔍 strict Regex Findings] =>", regexFindings.map(t => `${t.label}: "${t.text}"`));
 
                 // Merge ML hallucinations with hard Regex rules
                 const hybridResult = mergeHybridEntities(tokens, regexFindings);
 
-                console.log(`[Transformers.js] Total final PII tokens identified: ${hybridResult.length} (ML: ${tokens.length}, Regex: ${regexFindings.length})`);
+                console.log("[✅ Final Merged PII] =>", hybridResult.map(t => `${t.label}: "${t.text}"`));
+                console.groupEnd();
+
                 resolve(hybridResult);
             }
         };

@@ -254,7 +254,7 @@ function App() {
   return (
     <div class="app-container">
       <header class="header">
-        <Shield class="logo-icon" />
+        <img src="/wxt.svg" class="logo-icon" alt="PII-ka-boo Logo" />
         <h1 class="title">PII-ka-boo</h1>
       </header>
 

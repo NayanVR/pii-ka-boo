@@ -3,6 +3,11 @@ import { env, pipeline, type ProgressCallback } from "@huggingface/transformers"
 // Disable local model loading, we only want to fetch from the HF hub
 env.allowLocalModels = false;
 
+// Override WASM path to use local extension files instead of jsdelivr CDN
+// This prevents Content Security Policy (CSP) errors in Manifest V3
+env.backends.onnx.wasm!.wasmPaths = new URL("/ort-wasm/", location.origin).href;
+env.backends.onnx.wasm!.numThreads = 1; // Disable multithreading to avoid dynamic import of .mjs which MV3 blocks
+
 // We use the Singleton pattern so the pipeline is only loaded once in the worker
 class PipelineSingleton {
     static modelName = "onnx-community/piiranha-v1-detect-personal-information-ONNX";
@@ -12,6 +17,7 @@ class PipelineSingleton {
         if (this.instance === null) {
             this.instance = pipeline("token-classification", this.modelName, {
                 dtype: "fp16", // Using fp16 as requested to save space
+                device: "wasm", // Force WASM device to avoid WebGPU (JSEP) dynamic imports
                 progress_callback,
             });
         }
